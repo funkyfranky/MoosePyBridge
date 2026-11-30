@@ -43,6 +43,7 @@ default control endpoint `127.0.0.1:42001`.
 | `execute_bilateral_strategy.py` | DCS runtime state | Activate one bounded decision per coalition, then approve and execute both plans concurrently through their MOOSE COMMANDERs. |
 | `run_bilateral_conflict.py` | Mission-changing | Run a finite recurring blue/red conflict with independent cadence, concurrent COMMANDER execution, cooldowns, and cycle audit. |
 | `run_mission_conflict.py` | Mission-changing | Run both strategic coalition workers until the current DCS mission ends, with manual or automatic war declaration, idle-decision backoff, and same-mission client-restart recovery. |
+| `report_conflict.py` | Read-only | Summarize the latest retained conflict diagnostic run and a bounded DCS log excerpt without connecting to the daemon. |
 | `prepare_claim_recovery.py` | Mission-changing | Select one feasible neutral OPSZONE for red, declare war if needed, and interrupt the client after a durably recorded PATROLZONE submission; immediately continue with the normal mission conflict runner. |
 | `monitor_global_picture.py` | Read-only | Print and validate the complete global picture periodically. |
 | `run_auftrag_lifecycle.py` | Mission-changing | Run the representative bounded ONGUARD lifecycle used by the release test. |
@@ -54,6 +55,58 @@ default control endpoint `127.0.0.1:42001`.
 `example_support.py` provides shared repository bootstrap, daemon connection,
 and error handling for executable examples. It contains no mission-specific
 configuration and is not intended to be run directly.
+
+### Reactive planning acceptance
+
+With one active mission and no other conflict runner, declare war using the
+normal manual setup, then run:
+
+```powershell
+python -u examples/sdk/run_mission_conflict.py
+```
+
+Start at normal DCS speed. During an idle period, unchanged state should retain
+the planning backoff. A new own-INTEL contact, a zone ownership change, or an
+attack detected in an owned OPSZONE should produce a cycle with a corresponding
+`trigger` before the ordinary retry deadline, subject to the five-second
+reaction spacing and active-plan capacity. A cycle can still select nothing
+when candidates are infeasible or in cooldown. There is no preemption of an
+executing plan. A brief DCS pause must not advance mission-time deadlines;
+observation still samples on its wall-clock fallback. Resume, then end the
+mission and retain the `Situation observation` counters and the final `PASS`.
+
+The counters separate frequent lightweight polls from periodic batches of six
+selected snapshots and full coordinator decision refreshes. They exclude
+preflight, execution, and recovery requests, and are not total traffic counters.
+Inspect protocol logs if precise command volume or latency is required. The
+editable settings are `COORDINATOR_POLL_SECONDS`, `SITUATION_SNAPSHOT_SECONDS`,
+and `REACTION_MIN_INTERVAL_SECONDS`.
+
+For the observation-lock regression, retain the startup interval containing
+both initial decisions. `observation.polled` should continue while planning is
+awaiting responses. Additional snapshot batches can wait at a planning boundary;
+`observation.sample_boundary` records that wait separately. End the mission
+during planning if convenient: both workers must stop without executing a late
+planning result. Clock reads use the daemon's last DCS time, including heartbeats,
+and do not advance it during a pause.
+
+The runner automatically retains the important diagnostic data in
+`logs/conflict.jsonl` and up to five rotated backups. `Tee-Object` is optional.
+After the test, or while it runs, read the latest retained run with:
+
+```powershell
+python examples/sdk/report_conflict.py
+```
+
+The report reads local files only and includes a bounded excerpt from the newest
+standard DCS profile log. `--dcs-log` overrides that choice. DCS excerpt lines
+are not automatically matched to the run's time range. The JSONL records include
+`run_id`, UTC and mission time, decision reasons, changed objects, AUFTRAG events,
+and errors. Normal shutdown, Ctrl+C, and handled failures are recorded; a forced
+process termination may leave only the last flushed record. Diagnostic history
+rotates at approximately 8 MiB per file, with five backups, and is separate from
+the recovery audit. Use `--diagnostics-log` on the runner and the matching `--log`
+on the report for a custom path.
 
 ### Neutral claim recovery acceptance
 

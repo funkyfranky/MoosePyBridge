@@ -157,6 +157,66 @@ exactly one DCS mission generation. Mission end stops both coalition workers,
 discards their scheduling and cooldown state, and does not follow a restarted
 mission. Start the script again for the next mission.
 
+The mission runner observes the situation independently of decision cadence.
+Every two wall-clock seconds, a shared observer checks retained events and the
+latest daemon-observed DCS clock without taking the decision lock, sending a
+DCS command, or replacing the SDK world state. The clock comes from DCS traffic
+and heartbeats (normally every five mission seconds); it is not extrapolated
+from wall time. A separate sampler checks OPSZONEs, territories, LEGIONs, COHORTs,
+INTELs, and contacts every 15 mission seconds, with a 15-second wall-clock fallback.
+Snapshot batches serialize with planning and may wait for its current boundary;
+event and clock polls continue during that wait. Sampling is limited by the poll
+rate under acceleration. Intervals exclude command latency and event-loop delays.
+Full readiness is refreshed before a due decision, rather
+than on every idle poll. New or lost contacts wake their observing coalition;
+ownership changes and confirmed destruction wake both sides. Sampled changes
+to own-zone threats, own available assets, and own INTEL contacts also interrupt
+the planning pause. Contact movement uses one-kilometre cells to ignore small
+position changes.
+
+Reactive decisions have a five-second wall-clock minimum spacing per coalition;
+events arriving during that interval are coalesced. Candidate cooldowns and
+active-plan capacity still apply. Observation continues during execution, but
+a busy coalition processes its pending changes after its active plan finishes.
+A new observer requests one fresh assessment after recovery because changes
+during client downtime have no saved observation baseline. Cycle output and
+audit records include `trigger`; the final report includes observation poll,
+snapshot-batch, and coordinator readiness-refresh counts. Custom coordinators
+can opt in with `observation_provider=ConflictSituationMonitor(bridge)`.
+The coordinator uses the monitor's separate `poll` and `sample` methods; its
+standalone callable still performs both sequentially. Custom observation
+callbacks must be read-only. Mission-end signals cancel pending readiness,
+recommendation, activation, and sampling tasks before further execution.
+Changes arriving during an assessment remain pending for another decision.
+Diagnostics separate event-poll duration from snapshot lock wait using
+`observation.sample_boundary`.
+
+The mission runner automatically writes structured diagnostics to
+`logs/conflict.jsonl`, independent of console redirection. Records include UTC
+timestamps, elapsed wall time, run ID, daemon audit session, mission generation
+and time, decision candidates and reasons, reaction evidence, execution events,
+observation counters, Python logs, failures, and operator interruption. The
+file is flushed per record and rotates at approximately 8 MiB with five backups
+(`.1` through `.5`). Older diagnostic history can expire; the semantic audit
+remains the recovery source. Override the path with `--diagnostics-log`.
+
+Read the latest retained run without connecting to DCS or the daemon:
+
+```powershell
+python examples/sdk/report_conflict.py
+```
+
+The report includes the latest decision per coalition, recent outcomes and
+problems, observation counters, and recent situation changes. It automatically
+discovers `Saved Games/DCS*/Logs/dcs.log` and selects the most recently modified
+file, listing alternatives. Use `--dcs-log` to choose a different profile and
+`--run-id` to inspect an older retained run. The DCS excerpt reads at most the
+last 512 KiB and returns up to 50 relevant lines; it is supplemental evidence,
+not automatically attributed to the conflict run. An absent terminal record
+can mean an active run or an abrupt process exit. Reports flag expired startup
+records and skip incomplete JSONL lines. Codex can read these local files when
+asked to inspect a test; logging itself does not schedule background analysis.
+
 If the Python runner stops while that DCS mission continues, starting the same
 script again first loads coordinator cooldowns and execution snapshots from the
 current daemon audit session. It reconciles every coordinator-owned executing

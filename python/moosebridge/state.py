@@ -115,15 +115,26 @@ class MooseBridgeState:
         """
 
         message_type = message.get("type")
+        message_id = str(message.get("id") or "") if message_type == "event" else ""
+        if message_id and message_id in self.applied_event_ids:
+            return
 
         if message.get("source") == "dcs" or any(key in message for key in ("mission_time", "dcs_time")):
             previous_mission_time = self.clock.mission_time if self.clock else None
             next_clock = DcsTime.from_message(message)
-            if (
+            clock_moves_back = (
                 previous_mission_time is not None
                 and next_clock.mission_time is not None
                 and next_clock.mission_time < previous_mission_time
-            ):
+            )
+            # Event waits and destruction replay can deliver retained history.
+            # Keep its original timestamps in the event, without rewinding the
+            # scheduling clock or treating older evidence as a mission restart.
+            # Live transport rollback detection remains owned by the server.
+            historical_event = message_type == "event" and (
+                clock_moves_back or next_clock.mission_time is None
+            )
+            if clock_moves_back and not historical_event:
                 self.ammunition_tracker.reset()
                 self.ammunition.clear()
                 self.ammunition_objects.clear()
@@ -132,7 +143,8 @@ class MooseBridgeState:
                 self.active_player_aircraft.clear()
                 self.lost_intel_contact_objects.clear()
                 self.lost_intel_contacts.clear()
-            self.clock = next_clock
+            if not historical_event:
+                self.clock = next_clock
 
         if message_type == "heartbeat":
             self.connected = True
@@ -141,9 +153,6 @@ class MooseBridgeState:
             return
 
         if message_type == "event":
-            message_id = str(message.get("id") or "")
-            if message_id and message_id in self.applied_event_ids:
-                return
             self.events.append(message)
             self._apply_event(message)
             if message_id:

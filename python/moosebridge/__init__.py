@@ -580,6 +580,7 @@ from .strategic_coordinator import (
     format_strategic_coalition_cycle,
     strategic_coordinator_cycle_to_dict,
 )
+from .strategic_observation import ConflictObservation, ConflictSituationMonitor
 from .strategic import (
     CaptureBehavior,
     ComponentHealthEstimate,
@@ -746,6 +747,8 @@ __all__ = [
     "ConflictReadinessReport",
     "ConflictReadinessSeverity",
     "BilateralConflictCoordinator",
+    "ConflictObservation",
+    "ConflictSituationMonitor",
     "BilateralConflictRun",
     "CoordinatorCycleCallback",
     "CoordinatorEventCallback",

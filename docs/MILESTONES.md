@@ -454,6 +454,106 @@ continued bilateral operation, and mission-end shutdown are therefore accepted
 live under the retention policy; in-flight compaction remains covered by the
 automated checks rather than this console evidence.
 
+Closure review, 2026-09-11:
+
+- Client recovery, neutral-claim reconciliation, audit startup compaction, and
+  bilateral mission-end shutdown have live acceptance above. Reconnect replay,
+  reliable-event deduplication, and the decision-refresh mission-end race have
+  automated coverage. These results do not establish recovery of an active
+  plan across a daemon restart, which creates a new audit session.
+- Event history is bounded, and semantic audit retention protects recovery
+  checkpoints. Review found that full readiness was refreshed before checking
+  decision cadence or idle backoff. The reactive observation implementation
+  described below addresses this in the canonical mission runner; live load
+  and reaction acceptance remain pending.
+- Cross-generation isolation has automated checks for SDK registries,
+  diplomacy, execution history, and coordinator termination. The live
+  `test_mission_reset.py` checks world state, objectives, and goals across two
+  mission ends; it does not explicitly seed and assert every plan, reservation,
+  diplomacy incident, destruction result, and restored scheduling checkpoint.
+- Deterministic fixtures and stable ordering already exist. Complete the
+  acceptance review with a recorded bilateral decision fixture and explicit
+  repeatability assertions; add a seed only if a Python-controlled random
+  choice actually requires one.
+- Readiness, relationship, cycle, and final run summaries exist. The remaining
+  reporting work is one combined current campaign report covering mission
+  scope, active plans, recovery, scheduling, and retention status.
+- The extended soak records accelerated mission time. Its documented output
+  does not establish 60 minutes of wall-clock runtime. Record wall-clock
+  duration and restart boundaries in the final acceptance run. Concurrent
+  coordinators are prohibited operationally; automatic enforcement is also
+  worth addressing after the observed duplicate preparation run.
+
+Reactive observation is implemented as a shared monitor independent of coalition
+execution and decision cadence. The canonical runner checks events and time
+every two wall-clock seconds and samples six selected snapshot kinds every 15
+mission seconds with a wall-clock fallback. Event and sampled situation changes
+can interrupt a planning pause; coalition-private contact data only wakes its
+observer. Reactive decisions are coalesced with five-second wall-clock spacing,
+and always refresh full readiness and retain normal candidate cooldowns and
+capacity checks. Busy coalitions process pending changes after their current
+plan finishes. A restarted monitor requests one assessment after recovery to
+cover changes during downtime. Cycle audit/output records its trigger and the
+runner reports observation and decision-refresh counters.
+
+Automated checks cover reduced idle readiness/snapshot requests, private contact
+events, sampled attacks and asset availability, contact movement, event history
+gaps, paused and accelerated mission clocks, restored cooldowns, event bursts,
+observation during active execution, failure cleanup, and mission end while idle.
+The complete `python -m pytest tests -q` run passed with 1,132 tests and three
+skips after this implementation.
+A short live run must still confirm reduced snapshot traffic and timely reaction;
+the procedure is in `examples/sdk/README.md`. Next, extend the two-generation
+reset acceptance to all mission-scoped controller state, consolidate campaign
+reporting, and perform the final measured soak. Milestone 5 remains in progress.
+
+The canonical runner now automatically writes rotating JSONL diagnostics to
+`logs/conflict.jsonl` with run identity, UTC/wall/mission time, audit scope,
+decision candidates and reasons before submission, observed event/object changes,
+execution callbacks, cycle outcomes, counters, standard Python logs, and explicit
+completion/interruption/failure records. Diagnostic retention is approximately
+8 MiB per file with five backups and does not replace recovery audit checkpoints.
+`examples/sdk/report_conflict.py` provides a read-only summary of the latest or
+specified retained run plus a bounded supplemental DCS log excerpt. It reports
+missing startup history and tolerates incomplete records. This supplies a shared
+test-diagnostic report; the broader current campaign report and live acceptance
+remain open.
+
+The live run `b64706b925984246a2dcc21785af18ce` confirmed diagnostic collection,
+one completed red bridge strike, retained cooldowns, and clean bilateral shutdown.
+It exposed a 23.557-second startup observation gap while initial decisions held
+the shared planning lock; see `CONFLICT_RUN_2026-09-11_074308.md`. There were no
+idle cycles, so this run did not validate interruption of idle backoff.
+
+The observation lock coupling is now corrected: lightweight event/clock polling
+does not acquire the planning lock, while a separate snapshot sampler retains
+that boundary. Control-backed clock reads use daemon status without sending a
+DCS command or applying world snapshots to the SDK. The clock reflects observed
+traffic/heartbeats, not extrapolated time. Mission-end signals cancel pending
+planning steps; late changes during readiness remain queued. Diagnostics now
+separate snapshot-boundary lock wait from event-poll duration. Deterministic
+regressions suspend readiness, recommendation, and activation indefinitely and
+verify continued polling, mission-end shutdown, task cleanup, and no subsequent
+execution; another suspends sampling and verifies continued event polling.
+Live confirmation of the corrected startup behavior remains pending.
+
+The subsequent live run `126b1bd6120147c897df431991499d22` closes that startup
+observation-lock check: 124 event observations had a maximum interval of 2.020
+seconds and maximum call duration of 0.008 seconds, while snapshot-boundary wait
+reached 18.031 seconds independently. Both workers stopped at mission end. Red
+completed bridge destruction, maritime-site destruction, and capture with guarded
+consolidation of Town Gali. A separate issue remains: SDK mission time regressed
+from 4,921.140 to 3,804.536 around red's first maritime damage assessment, yielding
+a cooldown deadline already in the past at the next decision. Follow-up traced
+the old time to a retained blue F-16 destruction event replayed before red's
+assessment. State now rejects duplicate events before clock processing and
+preserves the scheduling clock and unrelated evidence when applying older or
+untimed events. Regression tests reproduce the original timestamps and verify
+that the corrected cooldown excludes the candidate at the next decision; live
+confirmation remains pending. The one idle
+cycle resumed after its normal deadline, so early backoff interruption remains
+unproven. See `CONFLICT_RUN_2026-09-11_075906.md` for the evidence and DCS findings.
+
 Required work:
 
 1. Exercise reconnects, daemon/client restarts, delayed and reordered events,

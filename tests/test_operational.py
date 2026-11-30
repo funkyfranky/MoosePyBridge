@@ -2791,6 +2791,31 @@ def test_execute_destroy_plan_replays_retained_scenery_destruction_before_assess
     asyncio.run(scenario())
 
 
+def test_destroy_assessment_uses_current_time_after_retained_destruction_replay() -> None:
+    class DelayedDestructionServer(_SceneryDestroyExecutionServer):
+        async def wait_for_event(self, *args, **kwargs):
+            event = await super().wait_for_event(*args, **kwargs)
+            self.event_history[-2]["mission_time"] = 3804.536
+            event["mission_time"] = 4921.140
+            return event
+
+    async def scenario() -> None:
+        bridge, plan = _executable_scenery_destroy_plan(DelayedDestructionServer())
+        bridge.state.destroyed_object_ids.add("SCENERY:Previous loss")
+
+        execution = await bridge.execute_plan(plan)
+
+        assert execution.status is OperationalPlanStatus.COMPLETED
+        assert execution.damage_assessments[0].mission_time == 4921.140
+        assert execution.damage_assessments[0].achieved_damage == 1.0
+        assert execution.completed_mission_time == 4921.140
+        assert "SCENERY:Previous loss" in bridge.state.destroyed_object_ids
+        destruction = next(event for event in bridge.state.events if event.get("event") == "object.destroyed")
+        assert destruction["mission_time"] == 3804.536
+
+    asyncio.run(scenario())
+
+
 def test_execute_destroy_plan_does_not_duplicate_live_scenery_destruction_event() -> None:
     async def scenario() -> None:
         bridge, plan = _executable_scenery_destroy_plan(_LiveSceneryDestroyExecutionServer())

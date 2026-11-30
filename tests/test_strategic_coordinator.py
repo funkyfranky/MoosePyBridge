@@ -42,6 +42,8 @@ from moosebridge import (
 )
 from moosebridge.clock import DcsTime
 from moosebridge.server import DcsMissionEndedError
+from moosebridge.state import MooseBridgeState
+from moosebridge.strategic_observation import ConflictObservation, ConflictSituationMonitor
 
 
 class _Readiness:
@@ -400,6 +402,45 @@ def test_blocked_cycle_terminalizes_goal_and_suppresses_candidate_until_cooldown
         assert client.server.records[0][1]["audit_session_id"] == "test-session"
         assert client.server.records[0][1]["status"] == "blocked"
         assert client.server.records[1][1]["status"] == "no_selection"
+
+    asyncio.run(scenario())
+
+
+def test_delayed_destruction_keeps_blocked_candidate_cooldown_in_the_future() -> None:
+    async def scenario() -> None:
+        pair = _decision("red", "Maritime target")
+        recommendation, activations = _recommendation(pair)
+        pair[1].plan.metadata.update(
+            test_execution_status=OperationalPlanStatus.BLOCKED,
+            test_blocked_reason="weighted destruction not achieved",
+        )
+        client = _Client(recommendation, activations)
+        client.state = MooseBridgeState(clock=DcsTime(mission_time=1617.730))
+
+        async def execute_probe(coalition):
+            client.state.apply_message({"type": "heartbeat", "source": "dcs", "mission_time": 4921.140})
+            client.state.apply_message({
+                "type": "event", "id": "retained-loss", "event": "object.destroyed",
+                "mission_time": 3804.536,
+                "payload": {"object_id": "SCENERY:Lost", "object_type": "SCENERY"},
+            })
+
+        client.execute_probe = execute_probe
+        coordinator = BilateralConflictCoordinator(
+            client,
+            lambda: asyncio.sleep(0, result=_Readiness(client)),
+            StrategicCoordinatorConfig(red_cadence_s=10.0, blocked_cooldown_s=300.0),
+        )
+        first = await coordinator.run_cycle("red")
+        assert first.status is StrategicCycleStatus.BLOCKED
+        assert first.completed_mission_time == 4921.140
+        assert first.attempts[0].cooldown.available_mission_time == pytest.approx(5221.140)
+
+        client.state.apply_message({"type": "heartbeat", "source": "dcs", "mission_time": 4940.362})
+        second = await coordinator.run_cycle("red")
+        assert second.status is StrategicCycleStatus.NO_SELECTION
+        assert client.excluded_calls[-1]["red"] == {pair[0].candidate_id}
+        assert len(client.activation_calls) == 1
 
     asyncio.run(scenario())
 
@@ -816,3 +857,267 @@ def test_coordinator_formatters_distinguish_bounded_and_mission_runs() -> None:
     assert "reason=all candidates are cooling down" in cycle_text
     assert "requested_cycles=until_mission_end" in run_text
     assert "no_selection=1" in run_text
+
+
+def test_observation_interrupts_idle_backoff_without_repeated_readiness(monkeypatch):
+    wall = [0.0]
+    monkeypatch.setattr("moosebridge.strategic_coordinator.time", SimpleNamespace(monotonic=lambda: wall[0]))
+
+    async def scenario():
+        recommendation = BilateralStrategicRecommendation(0, 100, "war", tuple(
+            StrategicDecisionPortfolio(side, 100, ()) for side in ("blue", "red")
+        ))
+        client = _Client(recommendation, {})
+        changes = []
+        observations = []
+
+        async def observe():
+            observations.append(wall[0])
+            result = ConflictObservation(0, client.state.clock.mission_time, tuple(changes))
+            changes.clear()
+            return result
+
+        coordinator = BilateralConflictCoordinator(
+            client, lambda: asyncio.sleep(0, result=_Readiness(client)),
+            StrategicCoordinatorConfig(poll_interval_s=2, reaction_interval_s=5),
+            observation_provider=observe,
+        )
+        for side in ("blue", "red"):
+            assert (await coordinator.run_cycle(side)).status is StrategicCycleStatus.NO_SELECTION
+        assert len(observations) == 1  # Both workers share one observer poll.
+        for second in (2, 4):
+            wall[0] = second
+            for side in ("blue", "red"):
+                assert await coordinator.run_cycle(side) is None
+        assert coordinator.readiness_refresh_count == 2
+        wall[0] = 6
+        changes.extend([("blue", "intel.new_contact")] * 20)
+        cycle = await coordinator.run_cycle("blue")
+        assert cycle.trigger == "intel.new_contact"
+        assert "trigger=intel.new_contact" in format_strategic_coalition_cycle(cycle)
+        assert client.server.records[-1][1]["trigger"] == "intel.new_contact"
+        assert await coordinator.run_cycle("red") is None
+        wall[0] = 8
+        changes.append(("blue", "situation_changed"))
+        assert await coordinator.run_cycle("blue") is None  # Reaction burst is coalesced.
+        wall[0] = 12
+        assert (await coordinator.run_cycle("blue")).trigger == "situation_changed"
+        assert await coordinator.run_cycle("blue") is None
+        assert coordinator.readiness_refresh_count == 4
+        wall[0] = 14
+        client.state.clock = DcsTime(mission_time=1000)
+        assert (await coordinator.run_cycle("red")).trigger == "cadence"
+        assert coordinator.readiness_refresh_count == 5
+
+    asyncio.run(scenario())
+
+
+def test_observation_reaction_keeps_restored_candidate_cooldown(monkeypatch):
+    wall = [0.0]
+    monkeypatch.setattr("moosebridge.strategic_coordinator.time", SimpleNamespace(monotonic=lambda: wall[0]))
+
+    async def scenario():
+        pair = _decision("blue", "Target")
+        recommendation, activations = _recommendation(pair)
+        client = _Client(recommendation, activations)
+        coordinator = BilateralConflictCoordinator(
+            client, lambda: asyncio.sleep(0, result=_Readiness(client)),
+        )
+        await coordinator.run_cycle("blue")
+        client.server.query_records = [
+            {"record_type": kind, "payload": payload} for kind, payload in client.server.records
+        ]
+        restored = BilateralConflictCoordinator(
+            client, lambda: asyncio.sleep(0, result=_Readiness(client)),
+            observation_provider=lambda: asyncio.sleep(0, result=ConflictObservation(
+                0, 100, (("blue", "observation_started"),),
+            )),
+        )
+        await restored._load_audit_state()
+        cycle = await restored.run_cycle("blue")
+        assert cycle.cycle_number == 2
+        assert cycle.status is StrategicCycleStatus.NO_SELECTION
+        assert cycle.trigger == "observation_started"
+        assert client.activation_calls == [pair[0].candidate_id]
+        assert client.excluded_calls[-1]["blue"] == {pair[0].candidate_id}
+        assert await restored.run_cycle("blue") is None
+        assert restored.readiness_refresh_count == 1
+
+    asyncio.run(scenario())
+
+
+def test_mission_end_during_observed_idle_stops_without_another_readiness():
+    async def scenario():
+        recommendation = BilateralStrategicRecommendation(0, 100, "war", tuple(
+            StrategicDecisionPortfolio(side, 100, ()) for side in ("blue", "red")
+        ))
+        client = _Client(recommendation, {})
+        cycles = []
+
+        async def observe():
+            if len(cycles) >= 2:
+                raise DcsMissionEndedError("mission ended while idle")
+            return ConflictObservation(0, 100)
+
+        coordinator = BilateralConflictCoordinator(
+            client, lambda: asyncio.sleep(0, result=_Readiness(client)),
+            StrategicCoordinatorConfig(poll_interval_s=0.001), observation_provider=observe,
+        )
+        result = await asyncio.wait_for(coordinator.run_until_mission_end(on_cycle=cycles.append), 1)
+        assert coordinator.readiness_refresh_count == 2
+        assert client.activation_calls == []
+        for side in ("blue", "red"):
+            assert result.coalition(side)[-1].status is StrategicCycleStatus.MISSION_CHANGED
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_observer_runs_during_execution_and_failure_cancels_workers(fail):
+    async def scenario():
+        recommendation, activations = _recommendation(
+            _decision("blue", "Blue target"), _decision("red", "Red target"),
+        )
+        client = _Client(recommendation, activations)
+        started = set()
+        finished = set()
+        observed = asyncio.Event()
+
+        async def execute(coalition):
+            started.add(coalition)
+            try:
+                await observed.wait()
+            finally:
+                finished.add(coalition)
+
+        async def observe():
+            if len(started) == 2:
+                if fail:
+                    raise RuntimeError("observation transport failed")
+                observed.set()
+                return ConflictObservation(0, 100, (("blue", "situation_changed"),))
+            return ConflictObservation(0, 100)
+
+        client.execute_probe = execute
+        coordinator = BilateralConflictCoordinator(
+            client, lambda: asyncio.sleep(0, result=_Readiness(client)),
+            StrategicCoordinatorConfig(poll_interval_s=0.001), observation_provider=observe,
+        )
+        if fail:
+            with pytest.raises(RuntimeError, match="observation transport failed"):
+                await asyncio.wait_for(coordinator.run(cycles_per_coalition=1), 1)
+        else:
+            await asyncio.wait_for(coordinator.run(cycles_per_coalition=1), 1)
+            assert observed.is_set()
+        assert finished == {"blue", "red"}
+        assert len(client.activation_calls) == 2
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("stage", ["readiness", "recommendation", "activation"])
+@pytest.mark.parametrize("boundary_source", ["observation", "passive_event"])
+def test_slow_planning_does_not_block_observation_or_mission_end(stage, boundary_source):
+    async def scenario():
+        recommendation, activations = _recommendation(_decision("blue", "Target"))
+        client = _Client(recommendation, activations)
+        started = asyncio.Event()
+        mission_end = asyncio.Event()
+        drained = asyncio.Event()
+        polls_during_planning = []
+        samples_during_planning = []
+        executions = []
+
+        async def slow(*args, **kwargs):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                drained.set()
+
+        async def readiness():
+            return _Readiness(client)
+
+        if stage == "readiness":
+            readiness = slow
+        elif stage == "recommendation":
+            client.recommend_bilateral_strategy = slow
+        else:
+            client.activate_strategic_decision = slow
+
+        class Monitor(ConflictSituationMonitor):
+            def __init__(self):
+                pass
+
+            async def poll(self):
+                if started.is_set():
+                    polls_during_planning.append(len(polls_during_planning))
+                    if len(polls_during_planning) >= 3:
+                        if boundary_source == "observation":
+                            raise DcsMissionEndedError("mission ended during slow planning")
+                        mission_end.set()
+                    return ConflictObservation(0, 120, (("blue", "intel.new_contact"),))
+                return ConflictObservation(0, 100)
+
+            async def sample(self):
+                if started.is_set():
+                    samples_during_planning.append(True)
+                return ConflictObservation(0, 100)
+
+        async def cursor():
+            return "cursor"
+
+        async def wait_event(*args, **kwargs):
+            await mission_end.wait()
+            return {"event": "mission.ended"}  # Even before the local generation updates.
+
+        client.server.event_cursor = cursor
+        client.server.wait_for_event = wait_event
+
+        async def execute(coalition):
+            executions.append(coalition)
+
+        client.execute_probe = execute
+        coordinator = BilateralConflictCoordinator(
+            client, readiness, StrategicCoordinatorConfig(poll_interval_s=0.001),
+            observation_provider=Monitor(),
+        )
+        result = await asyncio.wait_for(coordinator.run_until_mission_end(), 1)
+        assert len(polls_during_planning) >= 3
+        assert not samples_during_planning  # Snapshot batches stay behind the planning boundary.
+        assert drained.is_set()
+        assert not executions
+        assert all(result.coalition(side)[-1].status is StrategicCycleStatus.MISSION_CHANGED for side in ("blue", "red"))
+
+    asyncio.run(scenario())
+
+
+def test_change_arriving_during_readiness_remains_pending(monkeypatch):
+    wall = [0.0]
+    monkeypatch.setattr("moosebridge.strategic_coordinator.time", SimpleNamespace(monotonic=lambda: wall[0]))
+
+    async def scenario():
+        recommendation, activations = _recommendation(_decision("blue", "Target"))
+        client = _Client(recommendation, activations)
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def readiness():
+            started.set()
+            await release.wait()
+            return _Readiness(client)
+
+        async def observe():
+            reason = "observation_started" if wall[0] == 0 else "intel.new_contact"
+            return ConflictObservation(0, 100, (("blue", reason),))
+
+        coordinator = BilateralConflictCoordinator(client, readiness, observation_provider=observe)
+        cycle_task = asyncio.create_task(coordinator.run_cycle("blue"))
+        await asyncio.wait_for(started.wait(), 1)
+        wall[0] = 10
+        await asyncio.wait_for(coordinator._observe(), 1)
+        release.set()
+        cycle = await cycle_task
+        assert cycle.trigger == "observation_started"
+        assert coordinator._pending_changes == {"blue": "intel.new_contact"}
+
+    asyncio.run(scenario())

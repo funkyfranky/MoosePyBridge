@@ -8,9 +8,11 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 import inspect
 import math
+import time
 from typing import TYPE_CHECKING, Any
 
 from .conflict_readiness import ConflictReadinessReport
+from .conflict_diagnostics import record_diagnostic
 from .server import DcsMissionEndedError
 from .operational import OperationalPlanStatus
 from .operational_execution import (
@@ -20,6 +22,7 @@ from .operational_execution import (
     PlanReconciliationStatus,
 )
 from .strategic import StrategicGoal, StrategicGoalStatus, normalize_coalition
+from .strategic_observation import ConflictObservation, ConflictSituationMonitor
 from .strategic_decision import (
     BilateralStrategicRecommendation,
     StrategicDecision,
@@ -35,6 +38,7 @@ STRATEGIC_COORDINATOR_AUDIT_TYPE = "strategic_conflict_cycle"
 STRATEGIC_COORDINATOR_APPROVER = "Bilateral Conflict Coordinator"
 
 ReadinessProvider = Callable[[], Awaitable[ConflictReadinessReport]]
+ObservationProvider = Callable[[], Awaitable[ConflictObservation]]
 CoordinatorEventCallback = Callable[[str, PlanExecutionEvent], Any | Awaitable[Any]]
 CoordinatorCycleCallback = Callable[["StrategicCoalitionCycle"], Any | Awaitable[Any]]
 
@@ -83,12 +87,14 @@ class StrategicCoordinatorConfig:
     mission_timeout_s: float = 3600.0
     retain_audit: bool = True
     decision: StrategicDecisionConfig = field(default_factory=StrategicDecisionConfig)
+    reaction_interval_s: float = 5.0
 
     def __post_init__(self) -> None:
         positive = {
             "blue_cadence_s": self.blue_cadence_s,
             "red_cadence_s": self.red_cadence_s,
             "poll_interval_s": self.poll_interval_s,
+            "reaction_interval_s": self.reaction_interval_s,
             "mission_timeout_s": self.mission_timeout_s,
         }
         non_negative = {
@@ -158,6 +164,7 @@ class StrategicCoalitionCycle:
     recommendation: BilateralStrategicRecommendation
     attempts: tuple[StrategicCoordinatorAttempt, ...] = ()
     reason: str | None = None
+    trigger: str = "cadence"
 
 
 @dataclass(slots=True, frozen=True)
@@ -193,17 +200,43 @@ class BilateralConflictRun:
 
 
 class BilateralConflictCoordinator:
-    """Run independent blue and red strategic workers on shared policy rails."""
+    """Run independent blue and red strategic workers on shared policy rails.
+
+    An optional read-only observation provider keeps the mission clock current and wakes
+    idle workers on relevant changes. It runs during execution and recovery;
+    pending changes never bypass candidate cooldowns or interrupt active plans.
+    Without a provider, readiness polling retains the legacy scheduling path.
+    """
 
     def __init__(
         self,
         client: MooseBridgeClient,
         readiness_provider: ReadinessProvider,
         config: StrategicCoordinatorConfig | None = None,
+        *,
+        observation_provider: ObservationProvider | None = None,
     ) -> None:
         self.client = client
         self.readiness_provider = readiness_provider
         self.config = config or StrategicCoordinatorConfig()
+        self.observation_provider = (
+            observation_provider.poll if isinstance(observation_provider, ConflictSituationMonitor)
+            else observation_provider
+        )
+        self._sampling_provider = (
+            observation_provider.sample if isinstance(observation_provider, ConflictSituationMonitor)
+            else None
+        )
+        self.readiness_refresh_count = 0
+        self._observation_lock = asyncio.Lock()
+        self._last_observation_wall: float | None = None
+        self._observed_mission_time: float | None = None
+        self._pending_changes: dict[str, str] = {}
+        self._change_versions = {"blue": 0, "red": 0}
+        self._mission_boundary = asyncio.Event()
+        self._background_sampling = False
+        self._last_decision_wall: dict[str, float] = {}
+        self._wake = {coalition: asyncio.Event() for coalition in ("blue", "red")}
         self.mission_generation = client.state.mission_generation
         self._decision_lock = asyncio.Lock()
         self._cycle_numbers = {"blue": 0, "red": 0}
@@ -293,7 +326,11 @@ class BilateralConflictCoordinator:
             while cycles_per_coalition is None or len(cycles) < cycles_per_coalition:
                 cycle = await self.run_cycle(coalition, on_event=on_event)
                 if cycle is None:
-                    await asyncio.sleep(self.config.poll_interval_s)
+                    try:
+                        await asyncio.wait_for(self._wake[coalition].wait(), self.config.poll_interval_s)
+                    except TimeoutError:
+                        pass
+                    self._wake[coalition].clear()
                     continue
                 cycles.append(cycle)
                 if on_cycle is not None:
@@ -304,7 +341,33 @@ class BilateralConflictCoordinator:
                     break
             return tuple(cycles), tuple(recoveries)
 
-        blue, red = await asyncio.gather(worker("blue"), worker("red"))
+        worker_tasks = [asyncio.create_task(worker(side)) for side in ("blue", "red")]
+        workers = asyncio.gather(*worker_tasks)
+        observer = asyncio.create_task(self._observe_continuously()) if self.observation_provider else None
+        sampler = asyncio.create_task(self._sample_continuously()) if self._sampling_provider else None
+        background = [task for task in (observer, sampler) if task is not None]
+        self._background_sampling = sampler is not None
+        try:
+            # Background tasks normally end at mission end; any failure must
+            # still cancel both workers, including while another task is ending.
+            pending = set(background)
+            while pending and not workers.done():
+                done, _ = await asyncio.wait((workers, *pending), return_when=asyncio.FIRST_COMPLETED)
+                for task in done & pending:
+                    await task
+                    pending.remove(task)
+            blue, red = await workers
+            for task in background:
+                if task.done():
+                    await task
+        finally:
+            workers.cancel()
+            for task in worker_tasks:
+                task.cancel()
+            for task in background:
+                task.cancel()
+            await asyncio.gather(workers, *worker_tasks, *background, return_exceptions=True)
+            self._background_sampling = False
         cycles = tuple(sorted((*blue[0], *red[0]), key=_cycle_sort_key))
         recoveries = tuple(sorted((*blue[1], *red[1]), key=_recovery_sort_key))
         return BilateralConflictRun(
@@ -713,18 +776,127 @@ class BilateralConflictCoordinator:
             raise ValueError("strategic coordinator coalition must be blue or red")
 
         try:
+            await self._observe()
+            if self._sampling_provider is not None and not self._background_sampling:
+                await self._sample_once()
             return await self._run_cycle(coalition, on_event=on_event)
         except Exception as exc:
             if not self._has_mission_ended(exc):
                 raise
             return self._mission_changed_cycle(coalition, self._current_mission_time())
 
+    async def _observe_continuously(self) -> None:
+        """Keep observing while coalition workers execute or recover plans."""
+
+        while not self._has_mission_ended():
+            await self._observe()
+            if not self._has_mission_ended():
+                await asyncio.sleep(self.config.poll_interval_s)
+
+    async def _observe(self) -> None:
+        if self.observation_provider is None or self._has_mission_ended():
+            return
+        async with self._observation_lock:
+            now = time.monotonic()
+            if self._last_observation_wall is not None and now - self._last_observation_wall < self.config.poll_interval_s:
+                return
+            try:
+                observation = await self.observation_provider()
+                self._observed_mission_time = observation.mission_time
+                self._accept_observation(observation)
+                self._last_observation_wall = time.monotonic()
+                record_diagnostic(
+                    "observation.polled", mission_time=observation.mission_time,
+                    changes=dict(observation.changes), pending_changes=dict(self._pending_changes),
+                    next_idle_retry=dict(self._not_before_mission_time),
+                    decision_refreshes=self.readiness_refresh_count,
+                    duration_wall_s=round(self._last_observation_wall - now, 3),
+                )
+            except Exception as exc:
+                if not self._has_mission_ended(exc):
+                    raise
+            if self._has_mission_ended():
+                for wake in self._wake.values():
+                    wake.set()
+
+    def _accept_observation(self, observation: ConflictObservation) -> None:
+        if observation.mission_generation != self.mission_generation:
+            self._mission_ended = True
+        if self._has_mission_ended():
+            return
+        for coalition, reason in observation.changes:
+            if coalition in self._wake:
+                self._pending_changes[coalition] = reason
+                self._change_versions[coalition] += 1
+                self._wake[coalition].set()
+
+    async def _sample_continuously(self) -> None:
+        """Serialize additional snapshots with planning without holding up event polls."""
+
+        while not self._has_mission_ended():
+            await self._sample_once()
+            if not self._has_mission_ended():
+                await asyncio.sleep(self.config.poll_interval_s)
+
+    async def _sample_once(self) -> None:
+        if self._sampling_provider is None:
+            return
+        waiting = time.monotonic()
+        async with self._decision_lock:
+            if self._has_mission_ended():
+                return
+            acquired = time.monotonic()
+            try:
+                observation = await self._planning_step(self._sampling_provider)
+                self._accept_observation(observation)
+                record_diagnostic(
+                    "observation.sample_boundary",
+                    lock_wait_wall_s=round(acquired - waiting, 3),
+                    duration_wall_s=round(time.monotonic() - acquired, 3),
+                )
+            except Exception as exc:
+                if not self._has_mission_ended(exc):
+                    raise
+
+    async def _planning_step(self, operation: Callable[[], Awaitable[Any]]) -> Any:
+        """Discard in-flight planning at mission end and drain its local task."""
+
+        if self._has_mission_ended():
+            raise DcsMissionEndedError("DCS mission ended during coordinator planning")
+        task = asyncio.ensure_future(operation())
+        boundary = asyncio.create_task(self._mission_boundary.wait())
+        try:
+            await asyncio.wait((task, boundary), return_when=asyncio.FIRST_COMPLETED)
+            if self._has_mission_ended():
+                raise DcsMissionEndedError("DCS mission ended during coordinator planning")
+            return await task
+        finally:
+            task.cancel()
+            boundary.cancel()
+            await asyncio.gather(task, boundary, return_exceptions=True)
+
+    def _decision_due(self, coalition: str, mission_time: float | None) -> bool:
+        if mission_time is None:
+            return True
+        next_due = self._not_before_mission_time[coalition]
+        previous = self._last_cycle_mission_time[coalition]
+        if previous is not None:
+            cadence_due = previous + self.config.cadence(coalition)
+            next_due = cadence_due if next_due is None else max(next_due, cadence_due)
+        return next_due is None or mission_time >= next_due
+
     def _has_mission_ended(self, error: Exception | None = None) -> bool:
         # A command response can report mission end before the passive event
         # watcher updates the local generation. Retain that terminal boundary.
         if isinstance(error, DcsMissionEndedError):
             self._mission_ended = True
-        return self._mission_ended or self.client.state.mission_generation != self.mission_generation
+        ended = self._mission_ended or self.client.state.mission_generation != self.mission_generation
+        if ended:
+            self._mission_ended = True
+            self._mission_boundary.set()
+            for wake in self._wake.values():
+                wake.set()
+        return ended
 
     async def _run_cycle(
         self,
@@ -735,7 +907,25 @@ class BilateralConflictCoordinator:
         async with self._decision_lock:
             if self._has_mission_ended():
                 return self._mission_changed_cycle(coalition, None)
-            readiness = await self.readiness_provider()
+            reaction = self._pending_changes.get(coalition)
+            change_version = self._change_versions[coalition]
+            reaction_due = reaction is not None and (
+                coalition not in self._last_decision_wall
+                or time.monotonic() - self._last_decision_wall[coalition] >= self.config.reaction_interval_s
+            )
+            if self.observation_provider is not None and not reaction_due and not self._decision_due(
+                coalition, self._observed_mission_time
+            ):
+                return None
+            self.readiness_refresh_count += 1
+            refresh_started = time.monotonic()
+            readiness = await self._planning_step(self.readiness_provider)
+            record_diagnostic(
+                "readiness.refreshed", coalition=coalition,
+                duration_wall_s=round(time.monotonic() - refresh_started, 3),
+                mission_time=readiness.mission_time,
+                refresh_count=self.readiness_refresh_count,
+            )
             if (
                 readiness.mission_generation != self.mission_generation
                 or self._has_mission_ended()
@@ -743,29 +933,43 @@ class BilateralConflictCoordinator:
                 return self._mission_changed_cycle(coalition, readiness.mission_time)
             readiness.require_ready()
             mission_time = readiness.mission_time
-            previous = self._last_cycle_mission_time[coalition]
-            if mission_time is not None:
-                next_due = self._not_before_mission_time[coalition]
-                if previous is not None:
-                    cadence_due = previous + self.config.cadence(coalition)
-                    next_due = cadence_due if next_due is None else max(next_due, cadence_due)
-                if next_due is not None and mission_time < next_due:
-                    return None
+            if not reaction_due and not self._decision_due(coalition, mission_time):
+                return None
+            trigger = reaction or "cadence"
+            if self._change_versions[coalition] == change_version:
+                self._pending_changes.pop(coalition, None)
+            self._last_decision_wall[coalition] = time.monotonic()
 
             excluded = {
                 candidate_id
                 for (candidate_coalition, candidate_id), cooldown in self._cooldowns.items()
                 if candidate_coalition == coalition and cooldown.active(mission_time)
             }
-            recommendation = await self.client.recommend_bilateral_strategy(
+            recommendation = await self._planning_step(lambda: self.client.recommend_bilateral_strategy(
                 readiness,
                 config=self.config.decision,
                 excluded_candidate_ids={coalition: excluded},
                 retain_audit=self.config.retain_audit,
-            )
+            ))
+            if self._has_mission_ended():
+                return self._mission_changed_cycle(coalition, mission_time)
             decisions = recommendation.coalition(coalition).selected
             self._cycle_numbers[coalition] += 1
             cycle_number = self._cycle_numbers[coalition]
+            portfolio = recommendation.coalition(coalition)
+            record_diagnostic(
+                "decision.evaluated", coalition=coalition, cycle_number=cycle_number,
+                trigger=trigger, mission_time=mission_time,
+                excluded_candidate_ids=sorted(excluded),
+                selected=len(portfolio.selected), deferred=len(portfolio.deferred),
+                rejected=len(portfolio.rejected),
+                candidates=[{
+                    "candidate_id": item.candidate_id, "objective_id": item.objective_id,
+                    "disposition": item.disposition.value, "reason_code": item.reason_code.value,
+                    "reason": item.reason, "score": item.score.total if item.score else None,
+                    "plan_id": item.plan.plan_id if item.plan else None,
+                } for item in portfolio.decisions],
+            )
             self._last_cycle_mission_time[coalition] = mission_time
             self._not_before_mission_time[coalition] = (
                 mission_time + self.config.no_selection_backoff_s
@@ -776,13 +980,17 @@ class BilateralConflictCoordinator:
             activations: list[tuple[StrategicDecision, StrategicDecisionActivation]] = []
             activation_failures: list[StrategicCoordinatorAttempt] = []
             for decision in decisions:
+                if self._has_mission_ended():
+                    return self._mission_changed_cycle(coalition, mission_time)
                 try:
-                    activation = await self.client.activate_strategic_decision(
+                    activation = await self._planning_step(lambda: self.client.activate_strategic_decision(
                         recommendation,
                         decision,
                         retain_audit=self.config.retain_audit,
-                    )
+                    ))
                 except Exception as exc:
+                    if self._has_mission_ended(exc):
+                        return self._mission_changed_cycle(coalition, mission_time)
                     activation_failures.append(
                         self._failed_attempt(decision, None, exc, mission_time)
                     )
@@ -799,6 +1007,7 @@ class BilateralConflictCoordinator:
                 status=StrategicCycleStatus.NO_SELECTION,
                 recommendation=recommendation,
                 reason="no eligible strategic candidate was selected",
+                trigger=trigger,
             )
             await self._retain_cycle(cycle)
             return cycle
@@ -807,6 +1016,11 @@ class BilateralConflictCoordinator:
             decision: StrategicDecision,
             activation: StrategicDecisionActivation,
         ) -> StrategicCoordinatorAttempt:
+            if self._has_mission_ended():
+                return self._failed_attempt(
+                    decision, activation,
+                    DcsMissionEndedError("DCS mission ended before coordinator execution"), mission_time,
+                )
             async def forward(event: PlanExecutionEvent) -> None:
                 if on_event is None:
                     return
@@ -835,6 +1049,7 @@ class BilateralConflictCoordinator:
         cycle = StrategicCoalitionCycle(
             coalition=coalition,
             cycle_number=cycle_number,
+            trigger=trigger,
             mission_generation=self.mission_generation,
             started_mission_time=mission_time,
             completed_mission_time=self._current_mission_time(),
@@ -964,13 +1179,17 @@ class BilateralConflictCoordinator:
         if not callable(cursor_method) or not callable(wait_method):
             return None
         cursor = await cursor_method()
-        return asyncio.create_task(
-            wait_method(
+        async def watch():
+            result = await wait_method(
                 "mission.ended",
                 timeout=31_536_000.0,
                 after_id=cursor,
             )
-        )
+            self._mission_ended = True
+            self._has_mission_ended()
+            return result
+
+        return asyncio.create_task(watch())
 
 
 def strategic_coordinator_cycle_to_dict(cycle: StrategicCoalitionCycle) -> dict[str, object]:
@@ -985,6 +1204,7 @@ def strategic_coordinator_cycle_to_dict(cycle: StrategicCoalitionCycle) -> dict[
         "completed_mission_time": cycle.completed_mission_time,
         "status": cycle.status.value,
         "reason": cycle.reason,
+        "trigger": cycle.trigger,
         "attempts": [
             {
                 "candidate_id": attempt.decision.candidate_id,
@@ -1057,7 +1277,7 @@ def format_strategic_coalition_cycle(cycle: StrategicCoalitionCycle) -> str:
         f"[{cycle.coalition}] cycle={cycle.cycle_number} status={cycle.status.value} "
         f"mission_time={_time_text(cycle.started_mission_time)} "
         f"decisions={selected}/{deferred}/{rejected} "
-        f"(selected/deferred/rejected) attempts={attempts}"
+        f"(selected/deferred/rejected) attempts={attempts} trigger={cycle.trigger}"
     )
     return f"{text} reason={cycle.reason}" if cycle.reason else text
 

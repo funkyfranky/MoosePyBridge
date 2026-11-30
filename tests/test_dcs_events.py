@@ -502,6 +502,46 @@ def test_object_destroyed_event_updates_state_without_snapshot() -> None:
     assert report["longitude"] == 12.2
 
 
+@pytest.mark.parametrize("event_time", [125.5, None])
+def test_delayed_event_preserves_current_clock_and_unrelated_evidence(event_time) -> None:
+    state = MooseBridgeState()
+    state.apply_message({"type": "heartbeat", "source": "dcs", "mission_time": 200.0})
+    current_clock = state.clock
+    state.destroyed_object_ids.add("SCENERY:Previous loss")
+    state.loss_reports["LOSS:Previous"] = {"status": "destroyed"}
+    state.ammunition["UNIT:Other"] = {"object_id": "UNIT:Other"}
+    state.lost_intel_contacts["CONTACT:Previous"] = {"object_id": "CONTACT:Previous"}
+    message = destroyed_message()
+    message["source"] = "dcs"
+    message["mission_time"] = event_time
+
+    state.apply_message(message)
+
+    assert state.clock is current_clock
+    assert state.mission_generation == 0
+    assert state.destroyed_object_ids == {"SCENERY:Previous loss", "UNIT:Armor-1-1"}
+    assert "LOSS:Previous" in state.loss_reports
+    assert "UNIT:Other" in state.ammunition
+    assert "CONTACT:Previous" in state.lost_intel_contacts
+    assert state.events[-1]["mission_time"] == event_time
+
+
+def test_duplicate_event_cannot_restore_old_clock_or_erase_newer_loss() -> None:
+    state = MooseBridgeState()
+    message = destroyed_message()
+    state.apply_message(message)
+    state.apply_message({"type": "heartbeat", "source": "dcs", "mission_time": 200.0})
+    current_clock = state.clock
+    state.destroyed_object_ids.add("SCENERY:Later loss")
+
+    state.apply_message(message)
+
+    assert state.clock is current_clock
+    assert state.destroyed_object_ids == {"UNIT:Armor-1-1", "SCENERY:Later loss"}
+    assert "LOSS:event-unit-lost-1" in state.loss_reports
+    assert state.events == [message]
+
+
 def test_destroyed_scenery_object_is_retained_for_infrastructure_assessment() -> None:
     state = MooseBridgeState()
     message = destroyed_message()

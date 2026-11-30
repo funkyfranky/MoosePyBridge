@@ -34,7 +34,7 @@ from examples.control_server_client.interactive_control_client import (
     split_two_object_arguments,
 )
 from moosebridge.recommendations import AuftragRecommendation
-from moosebridge.control_sdk import sdk_from_control_client
+from moosebridge.control_sdk import ControlSdkAdapter, sdk_from_control_client
 from moosebridge.protocol import BridgeCommand
 from moosebridge.sdk_backend import SdkBackend
 from moosebridge.sdk import NearestResult
@@ -127,6 +127,31 @@ def test_control_backed_sdk_routes_player_feedback_commands_through_control_api(
             }
         finally:
             bridge.close()
+            await server.stop()
+
+    asyncio.run(scenario())
+
+
+def test_observation_metadata_does_not_apply_world_state_or_send_dcs_commands() -> None:
+    async def scenario():
+        from moosebridge.clock import DcsTime
+
+        daemon, server, control = await _with_control_server()
+        adapter = ControlSdkAdapter(control)
+        control.state.clock = DcsTime(mission_time=100)
+        control.state.groups = {"GROUP:local": {"object_id": "GROUP:local"}}
+        daemon.state.clock = DcsTime(mission_time=150)
+        daemon.state.mission_generation = 2
+        daemon.state.groups = {"GROUP:remote": {"object_id": "GROUP:remote"}}
+        try:
+            status = await adapter.observe_mission()
+            assert status["clock"]["mission_time"] == 150
+            assert status["mission_generation"] == 2
+            assert control.state.clock.mission_time == 100
+            assert control.state.mission_generation == 0
+            assert set(control.state.groups) == {"GROUP:local"}
+            assert daemon.commands == []
+        finally:
             await server.stop()
 
     asyncio.run(scenario())
@@ -240,6 +265,41 @@ def test_control_event_wait_applies_mission_boundary_once_and_forwards_original_
             assert observed == [event]
         finally:
             bridge.close()
+            await server.stop()
+
+    asyncio.run(scenario())
+
+
+def test_control_event_wait_preserves_newer_state_time_when_returning_history() -> None:
+    async def scenario() -> None:
+        daemon = MooseBridgeServer()
+        server = MooseBridgeControlServer(daemon, host="127.0.0.1", port=0)
+        await server.start()
+        control = MooseBridgeControlClient("127.0.0.1", _control_port(server))
+        event = {
+            "type": "event", "source": "dcs", "id": "retained-loss",
+            "event": "object.destroyed", "mission_time": 3804.536,
+            "payload": {"object_id": "SCENERY:Lost", "object_type": "SCENERY"},
+        }
+        try:
+            await daemon._handle_line(json.dumps(event))
+            await daemon._handle_line(json.dumps({
+                "type": "heartbeat", "source": "dcs", "mission_time": 4921.140,
+            }))
+            await control.get_state(kinds=())
+            current_clock = control.state.clock
+
+            returned = await control.wait_for_event("object.destroyed", timeout=1.0)
+            control.state.apply_message(returned)
+
+            assert returned == event
+            assert returned["mission_time"] == 3804.536
+            assert control.state.clock is current_clock
+            assert control.state.clock.mission_time == 4921.140
+            assert control.state.mission_generation == 0
+            assert "SCENERY:Lost" in control.state.destroyed_object_ids
+            assert len(control.state.events) == 1
+        finally:
             await server.stop()
 
     asyncio.run(scenario())

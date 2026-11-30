@@ -93,6 +93,15 @@ class ControlSdkAdapter:
 
         return await self.client.event_cursor(timeout=self.timeout)
 
+    async def observe_mission(self) -> dict[str, Any]:
+        """Read daemon clock/boundary metadata without replacing SDK world state.
+
+        The clock is the latest daemon-observed DCS time (heartbeat or traffic),
+        not wall-clock extrapolation. This request issues no DCS command.
+        """
+
+        return await self.client.request("control.status", timeout=self.timeout)
+
     async def query_events(
         self,
         event_name: str = "*",
